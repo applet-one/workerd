@@ -1,18 +1,8 @@
-# Hello workerd on Azure Container Apps
+# SQLite-backed Durable Object on Azure Container Apps
 
-This example runs a stateless Worker in Cloudflare's published workerd container. Azure Container Apps provides an HTTPS endpoint and scales the app to zero when idle. A BusyBox init container copies the two sample files onto a shared ephemeral volume, so the demo doesn't require a custom image or a container registry. The source files are part of the deployment configuration; don't put secrets in them.
+This example runs a counter in Cloudflare's published workerd container. The Durable Object executes SQL against a local SQLite database. In workerd's experimental cluster mode, Azure Blob Storage holds the durable state, so workerd can restore the database when a replacement replica starts with an empty disk. Blob Storage is not mounted as a filesystem.
 
-## Run locally
-
-From this directory, with Docker running:
-
-```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD:/worker:ro" \
-  --entrypoint /usr/local/bin/workerd docker.io/cloudflare/workerd:1.20261217.1 \
-  serve /worker/config.capnp
-```
-
-In another terminal, `curl -fsS http://localhost:8080/` returns `{"message":"Hello from workerd on Azure!"}`. `GET /healthz` returns `ok`.
+The app has a public HTTPS endpoint and at most one replica. Its peer listener binds to loopback, so this is not a multi-replica or high-availability setup. A BusyBox init container stages the source files in an ephemeral volume so the demo doesn't need a custom image or a container registry. For a larger app, [build a custom workerd image](../../docker/README.md#serve-a-wrangler-project). Don't put secrets in the source files.
 
 ## Deploy to Azure
 
@@ -21,20 +11,31 @@ Install the Azure CLI, sign in with `az login`, and select the intended subscrip
 ```sh
 az bicep install
 az provider register --namespace Microsoft.App --wait
+az provider register --namespace Microsoft.Storage --wait
 az group create --name workerd-hello-rg --location eastus
 
+# Generate once; keep the value somewhere secure to reuse for redeployments.
+cluster_key=$(openssl rand -hex 32)
 url=$(az deployment group create --resource-group workerd-hello-rg \
-  --name workerd-hello --template-file main.bicep \
+  --name workerd-counter --template-file main.bicep \
+  --parameters clusterKey="$cluster_key" \
   --query properties.outputs.url.value -o tsv)
-curl -fsS "$url/"
-curl -fsS "$url/healthz"
 ```
 
-The first request after a period of inactivity can take longer while Azure starts a replica. The init container stages the source files each time a replica starts; its volume is not persistent. To update the Worker, edit `worker.js` and run the same deployment again. For a larger app, bake the source into a [custom workerd image](../../docker/README.md#serve-a-wrangler-project) rather than passing it through the deployment template.
+The template creates a dedicated storage account with anonymous Blob access disabled. It passes the account key and cluster key to workerd through Container Apps secrets. The storage account key grants access to the whole account, so don't share this account with unrelated workloads. The template does not configure persistent log export. With the `2025-01-01` Azure resource API, omit `appLogsConfiguration` rather than setting `destination` to the literal string `none`.
 
-This template does not configure persistent log export. With the `2025-01-01` Azure resource API, omit `appLogsConfiguration` if you don't want to configure a destination: setting `destination` to the literal string `none` is rejected by deployment validation.
+## Try the counter
 
-The endpoint is public and does not require authentication. Azure usage charges can apply. To remove the demo and its environment, delete its dedicated resource group:
+```sh
+curl -fsS "$url/"            # {"value":0} on a fresh deployment
+curl -fsS -X POST "$url/"    # {"value":1}
+curl -fsS "$url/"            # {"value":1}, without incrementing
+curl -fsS "$url/healthz"     # ok
+```
+
+The first request after idle can be slower while Azure starts a replica. To verify recovery with a fresh local disk, delete **only** the Container App (`az containerapp delete -g workerd-hello-rg -n workerd-hello --yes`), redeploy with the same cluster key, and read the count again. Keep the storage account, Blob container, and prefix in place between deployments.
+
+Anyone who can reach the endpoint can increment the counter. Azure compute and storage charges can apply. To remove the app **and its stored state**, delete the dedicated resource group:
 
 ```sh
 az group delete --name workerd-hello-rg --yes --no-wait

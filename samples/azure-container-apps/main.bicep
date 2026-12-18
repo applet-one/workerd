@@ -1,8 +1,35 @@
 param location string = resourceGroup().location
 param appName string = 'workerd-hello'
+@secure()
+@minLength(32)
+param clusterKey string
 
 var port = 8080
 var sourceMount = [{ volumeName: 'source', mountPath: '/worker' }]
+
+resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'wd${uniqueString(resourceGroup().id, appName)}'
+  location: location
+  kind: 'StorageV2'
+  sku: { name: 'Standard_LRS' }
+  properties: {
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: true
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storageAccount
+  name: 'default'
+}
+
+resource stateContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'workerd-state'
+  properties: { publicAccess: 'None' }
+}
 
 resource environment 'Microsoft.App/managedEnvironments@2025-01-01' = {
   name: '${appName}-env'
@@ -20,6 +47,10 @@ resource app 'Microsoft.App/containerApps@2025-01-01' = {
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
+      secrets: [
+        { name: 'cluster-key', value: clusterKey }
+        { name: 'storage-key', value: storageAccount.listKeys().keys[0].value }
+      ]
       ingress: {
         external: true
         targetPort: port
@@ -51,7 +82,13 @@ resource app 'Microsoft.App/containerApps@2025-01-01' = {
           name: 'workerd'
           image: 'docker.io/cloudflare/workerd:1.20261217.1'
           command: ['/usr/local/bin/workerd']
-          args: ['serve', '/worker/config.capnp']
+          args: ['serve', '--experimental', '/worker/config.capnp']
+          env: [
+            { name: 'WORKERD_CLUSTER_BUCKET', value: 'az://${stateContainer.name}/counter' }
+            { name: 'WORKERD_CLUSTER_KEY', secretRef: 'cluster-key' }
+            { name: 'AZURE_STORAGE_ACCOUNT', value: storageAccount.name }
+            { name: 'AZURE_STORAGE_KEY', secretRef: 'storage-key' }
+          ]
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
           volumeMounts: sourceMount
           probes: [
